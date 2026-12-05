@@ -8,17 +8,20 @@ namespace WebCountry.Services
         private readonly IGeoIPService _geoIPService;
         private readonly MaxMindOptions _maxMindOptions;
         private readonly IPInfoOptions _ipInfoOptions;
+        private readonly IP2LocationOptions _ip2LocationOptions;
         private readonly ILogger<DatabaseUpdateService> _logger;
 
         public DatabaseUpdateService(
             IGeoIPService geoIPService,
             IOptions<MaxMindOptions> maxMindOptions,
             IOptions<IPInfoOptions> ipInfoOptions,
+            IOptions<IP2LocationOptions> ip2LocationOptions,
             ILogger<DatabaseUpdateService> logger)
         {
             _geoIPService = geoIPService;
             _maxMindOptions = maxMindOptions.Value;
             _ipInfoOptions = ipInfoOptions.Value;
+            _ip2LocationOptions = ip2LocationOptions.Value;
             _logger = logger;
         }
 
@@ -26,19 +29,17 @@ namespace WebCountry.Services
         {
             _logger.LogInformation("Database update service started");
 
-            // Initial database check and download if not exists
-            if (!_geoIPService.IsDatabaseAvailable())
-            {
-                _logger.LogInformation("Database not available, attempting initial download");
-                await _geoIPService.UpdateDatabaseAsync();
-            }
+            // Initial download of any database that is not available yet
+            await _geoIPService.UpdateMissingDatabasesAsync();
 
             while (!stoppingToken.IsCancellationRequested)
             {
                 try
                 {
-                    // Use the minimum update interval to ensure both databases are updated regularly
-                    var updateIntervalHours = Math.Min(_ipInfoOptions.UpdateIntervalHours, _maxMindOptions.UpdateIntervalHours);
+                    // Use the minimum update interval to ensure all databases are updated regularly
+                    var updateIntervalHours = Math.Min(
+                        _ip2LocationOptions.UpdateIntervalHours,
+                        Math.Min(_ipInfoOptions.UpdateIntervalHours, _maxMindOptions.UpdateIntervalHours));
                     var delay = TimeSpan.FromHours(updateIntervalHours);
                     _logger.LogInformation("Next database update scheduled in {Hours} hours", updateIntervalHours);
 

@@ -16,6 +16,26 @@ namespace WebCountry.Models
         /// </summary>
         public string? CountryName { get; set; }
 
+        /// <summary>
+        /// Region or state name, such as "California"
+        /// </summary>
+        public string? Region { get; set; }
+
+        /// <summary>
+        /// City name, such as "Mountain View"
+        /// </summary>
+        public string? City { get; set; }
+
+        /// <summary>
+        /// Latitude of the city in decimal degrees
+        /// </summary>
+        public double? Latitude { get; set; }
+
+        /// <summary>
+        /// Longitude of the city in decimal degrees
+        /// </summary>
+        public double? Longitude { get; set; }
+
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? Source { get; set; }
 

@@ -1,3 +1,4 @@
+using System.Net;
 using MaxMind.GeoIP2;
 using MaxMind.GeoIP2.Exceptions;
 using Microsoft.Extensions.Options;
@@ -13,6 +14,8 @@ namespace WebCountry.Services
     {
         private readonly MaxMindOptions _maxMindOptions;
         private readonly IPInfoOptions _ipInfoOptions;
+        private readonly IP2LocationDatabase _ip2Location;
+        private readonly IReadOnlyList<string> _sourcePriority;
         private readonly ILogger<GeoIPService> _logger;
         private readonly HttpClient _httpClient;
         private Reader? _ipInfoReader;
@@ -22,13 +25,18 @@ namespace WebCountry.Services
         public GeoIPService(
             IOptions<MaxMindOptions> maxMindOptions,
             IOptions<IPInfoOptions> ipInfoOptions,
+            IOptions<GeoIPOptions> geoIPOptions,
+            IP2LocationDatabase ip2Location,
             ILogger<GeoIPService> logger,
             HttpClient httpClient)
         {
             _maxMindOptions = maxMindOptions.Value;
             _ipInfoOptions = ipInfoOptions.Value;
+            _ip2Location = ip2Location;
             _logger = logger;
             _httpClient = httpClient;
+            _sourcePriority = ResolveSourcePriority(geoIPOptions.Value.SourcePriority);
+            _logger.LogInformation("GeoIP source priority: {Sources}", string.Join(" > ", _sourcePriority));
             InitializeDatabases();
         }
 
@@ -51,7 +59,7 @@ namespace WebCountry.Services
                 // Use lock to ensure thread safety when accessing readers
                 lock (_lockObject)
                 {
-                    if (_ipInfoReader == null && _maxMindReader == null)
+                    if (_ipInfoReader == null && _maxMindReader == null && !_ip2Location.IsLoaded)
                     {
                         return new IPLocationResponse
                         {
@@ -61,63 +69,18 @@ namespace WebCountry.Services
                         };
                     }
 
-                    // Try IPInfo first
-                    if (_ipInfoReader != null)
+                    // The first source that knows the address answers; only IP2Location carries region and city.
+                    foreach (var source in _sourcePriority)
                     {
-                        try
+                        var result = LookupSource(source, ip!);
+                        if (result != null)
                         {
-                            var data = _ipInfoReader.Find<Dictionary<string, object>>(ip!);
-                            if (data != null && data.TryGetValue("country_code", out var countryCode))
-                            {
-                                var country = countryCode?.ToString();
-                                var countryName = data.TryGetValue("country", out var name) ? name?.ToString() : string.Empty;
+                            result.Ip = ipAddress;
+                            result.Source = source;
+                            return result;
+                        }
 
-                                return new IPLocationResponse
-                                {
-                                    Ip = ipAddress,
-                                    Country = country,
-                                    CountryName = countryName,
-                                    Source = "ipinfo",
-                                    IsSuccess = null,  // Success - don't include in JSON
-                                    Message = null     // Success - don't include in JSON
-                                };
-                            }
-                            else
-                            {
-                                _logger.LogDebug("IP address {Ip} not found in IPInfo database, trying MaxMind", ipAddress);
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            _logger.LogWarning(ex, "Error querying IPInfo database for IP {Ip}, trying MaxMind", ipAddress);
-                        }
-                    }
-
-                    // Fallback to MaxMind
-                    if (_maxMindReader != null)
-                    {
-                        try
-                        {
-                            var response = _maxMindReader.Country(ip!);
-                            return new IPLocationResponse
-                            {
-                                Ip = ipAddress,
-                                Country = response.Country.IsoCode,
-                                CountryName = response.Country.Name,
-                                Source = "maxmind",
-                                IsSuccess = null,  // Success - don't include in JSON
-                                Message = null     // Success - don't include in JSON
-                            };
-                        }
-                        catch (AddressNotFoundException)
-                        {
-                            return new IPLocationResponse
-                            {
-                                Ip = ipAddress,
-                                IsSuccess = false,
-                                Message = "IP address not found in database"
-                            };
-                        }
+                        _logger.LogDebug("IP address {Ip} not found in {Source} database", ipAddress, source);
                     }
 
                     return new IPLocationResponse
@@ -140,12 +103,135 @@ namespace WebCountry.Services
             }
         }
 
+        private IPLocationResponse? LookupSource(string source, IPAddress ip)
+        {
+            try
+            {
+                return source switch
+                {
+                    GeoIPOptions.IP2LocationSource => _ip2Location.Lookup(ip),
+                    GeoIPOptions.IPInfoSource => LookupIPInfo(ip),
+                    GeoIPOptions.MaxMindSource => LookupMaxMind(ip),
+                    _ => null
+                };
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Error querying {Source} database for IP {Ip}", source, ip);
+                return null;
+            }
+        }
+
+        private IPLocationResponse? LookupIPInfo(IPAddress ip)
+        {
+            if (_ipInfoReader == null)
+            {
+                return null;
+            }
+
+            var data = _ipInfoReader.Find<Dictionary<string, object>>(ip);
+            var country = data != null && data.TryGetValue("country_code", out var countryCode) ? countryCode?.ToString() : null;
+            if (string.IsNullOrEmpty(country))
+            {
+                return null;
+            }
+
+            return new IPLocationResponse
+            {
+                Country = country,
+                CountryName = data!.TryGetValue("country", out var name) ? name?.ToString() : null
+            };
+        }
+
+        private IPLocationResponse? LookupMaxMind(IPAddress ip)
+        {
+            if (_maxMindReader == null)
+            {
+                return null;
+            }
+
+            try
+            {
+                var response = _maxMindReader.Country(ip);
+
+                // Anycast networks carry only a registered country; treat them as not found.
+                if (string.IsNullOrEmpty(response.Country.IsoCode))
+                {
+                    return null;
+                }
+
+                return new IPLocationResponse
+                {
+                    Country = response.Country.IsoCode,
+                    CountryName = response.Country.Name
+                };
+            }
+            catch (AddressNotFoundException)
+            {
+                return null;
+            }
+        }
+
+        private IReadOnlyList<string> ResolveSourcePriority(IEnumerable<string> configured)
+        {
+            var sources = new List<string>();
+            foreach (var name in configured)
+            {
+                var source = name?.Trim().ToLowerInvariant() ?? string.Empty;
+                if (!GeoIPOptions.DefaultSourcePriority.Contains(source))
+                {
+                    _logger.LogWarning("Unknown GeoIP source '{Source}' in {Section}:SourcePriority is ignored", name, GeoIPOptions.SectionName);
+                    continue;
+                }
+
+                if (!sources.Contains(source))
+                {
+                    sources.Add(source);
+                }
+            }
+
+            return sources.Count > 0 ? sources : GeoIPOptions.DefaultSourcePriority;
+        }
+
         public async Task<bool> UpdateDatabaseAsync()
         {
+            var ip2LocationSuccess = await _ip2Location.UpdateAsync();
             var ipInfoSuccess = await UpdateIPInfoDatabaseAsync();
             var maxMindSuccess = await UpdateMaxMindDatabaseAsync();
 
-            return ipInfoSuccess && maxMindSuccess;
+            return ip2LocationSuccess && ipInfoSuccess && maxMindSuccess;
+        }
+
+        public async Task<bool> UpdateMissingDatabasesAsync()
+        {
+            bool ip2LocationMissing, ipInfoMissing, maxMindMissing;
+            lock (_lockObject)
+            {
+                ip2LocationMissing = !_ip2Location.IsLoaded;
+                ipInfoMissing = _ipInfoReader == null;
+                maxMindMissing = _maxMindReader == null;
+            }
+
+            var success = true;
+            if (ip2LocationMissing)
+            {
+                _logger.LogInformation("IP2Location database not available, attempting initial download");
+                success &= await _ip2Location.UpdateAsync();
+            }
+
+            if (ipInfoMissing)
+            {
+                _logger.LogInformation("IPInfo database not available, attempting initial download");
+                success &= await UpdateIPInfoDatabaseAsync();
+            }
+
+            if (maxMindMissing)
+            {
+                _logger.LogInformation("MaxMind database not available, attempting initial download");
+                success &= await UpdateMaxMindDatabaseAsync();
+            }
+
+            return success;
         }
 
         private async Task<bool> UpdateIPInfoDatabaseAsync()
@@ -275,7 +361,8 @@ namespace WebCountry.Services
         {
             lock (_lockObject)
             {
-                return (_ipInfoReader != null && File.Exists(_ipInfoOptions.DatabasePath)) ||
+                return (_ip2Location.IsLoaded && File.Exists(_ip2Location.DatabasePath)) ||
+                       (_ipInfoReader != null && File.Exists(_ipInfoOptions.DatabasePath)) ||
                        (_maxMindReader != null && File.Exists(_maxMindOptions.DatabasePath));
             }
         }
@@ -287,60 +374,46 @@ namespace WebCountry.Services
                 var response = new DatabaseStatusResponse();
                 var statuses = new List<string>();
 
-                // Check IPInfo database
-                if (File.Exists(_ipInfoOptions.DatabasePath))
+                // Listed in lookup order (unqueried sources last), so LastModified comes from the first available source.
+                foreach (var source in _sourcePriority.Concat(GeoIPOptions.DefaultSourcePriority.Except(_sourcePriority)))
                 {
-                    try
+                    var (name, path, loaded) = source switch
                     {
-                        var fileInfo = new FileInfo(_ipInfoOptions.DatabasePath);
-                        var available = _ipInfoReader != null;
-                        statuses.Add($"IPInfo: {(available ? "available" : "file exists but not loaded")} (last modified: {fileInfo.LastWriteTime})");
-
-                        if (available && response.LastModified == null)
-                        {
-                            response.LastModified = fileInfo.LastWriteTime;
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "Error getting IPInfo database file information");
-                        statuses.Add("IPInfo: error accessing database file");
-                    }
-                }
-                else
-                {
-                    statuses.Add("IPInfo: database file not found");
+                        GeoIPOptions.IP2LocationSource => ("IP2Location", _ip2Location.DatabasePath, _ip2Location.IsLoaded),
+                        GeoIPOptions.IPInfoSource => ("IPInfo", _ipInfoOptions.DatabasePath, _ipInfoReader != null),
+                        _ => ("MaxMind", _maxMindOptions.DatabasePath, _maxMindReader != null)
+                    };
+                    statuses.Add(GetFileStatus(name, path, loaded, response));
                 }
 
-                // Check MaxMind database
-                if (File.Exists(_maxMindOptions.DatabasePath))
-                {
-                    try
-                    {
-                        var fileInfo = new FileInfo(_maxMindOptions.DatabasePath);
-                        var available = _maxMindReader != null;
-                        statuses.Add($"MaxMind: {(available ? "available" : "file exists but not loaded")} (last modified: {fileInfo.LastWriteTime})");
-
-                        if (available && response.LastModified == null)
-                        {
-                            response.LastModified = fileInfo.LastWriteTime;
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "Error getting MaxMind database file information");
-                        statuses.Add("MaxMind: error accessing database file");
-                    }
-                }
-                else
-                {
-                    statuses.Add("MaxMind: database file not found");
-                }
-
-                response.IsAvailable = _ipInfoReader != null || _maxMindReader != null;
+                response.IsAvailable = _ip2Location.IsLoaded || _ipInfoReader != null || _maxMindReader != null;
                 response.Message = string.Join("; ", statuses);
 
                 return response;
+            }
+        }
+
+        private string GetFileStatus(string name, string path, bool loaded, DatabaseStatusResponse response)
+        {
+            if (!File.Exists(path))
+            {
+                return $"{name}: database file not found";
+            }
+
+            try
+            {
+                var fileInfo = new FileInfo(path);
+                if (loaded && response.LastModified == null)
+                {
+                    response.LastModified = fileInfo.LastWriteTime;
+                }
+
+                return $"{name}: {(loaded ? "available" : "file exists but not loaded")} (last modified: {fileInfo.LastWriteTime})";
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error getting {Source} database file information", name);
+                return $"{name}: error accessing database file";
             }
         }
 
